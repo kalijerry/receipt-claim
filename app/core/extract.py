@@ -269,7 +269,7 @@ def _read_one(ocr, today, ctx):
             warnings.append(("date_photo", "票面未识别到日期，已使用照片拍摄日期，请核对"))
         else:
             date_source = "none"
-            warnings.append(("date_none", "未识别到日期，请手动填写"))
+            warnings.append(("date_none", "未识别到日期（可以不填，只影响排序和文件名）"))
     elif date_agree < 0.6:
         warnings.append(("date_multi", "票面出现多个不同日期，请核对"))
     if amount is None:
@@ -346,7 +346,8 @@ def _merge(a, b, ctx):
 
 
 def _check_date(res, ctx):
-    """A printed date must also fit the photo's time and the trip dates, or a person looks at it."""
+    """A printed date must also fit the photo's time, or a person looks at it. (A date outside the trip's dates is
+    not a problem: the trip dates only set the total allowance.)"""
     if res["date_source"] != "ocr" or not res["date"]:
         return
     d = date.fromisoformat(res["date"])
@@ -358,8 +359,6 @@ def _check_date(res, ctx):
         res["_w"].append(("date_exif", f"票面日期 {d} 与照片拍摄日期 {exif} 相差 {abs((d - exif).days)} 天，请核对"
                                        + ("（也可能是事后才拍照）" if inside else "")))
         return
-    if periods and not inside:
-        res["_w"].append(("date_period", f"票面日期 {d} 不在报销日期内，请核对"))
 
 
 def extract(ocr, today=None, periods=None):

@@ -5,7 +5,8 @@ Trip state lives in output/<trip>/trip.json:
   "name": "...", "rate": 50, "currency": "GBP",
   "periods": [{"start": "2026-09-03", "end": "2026-09-06"}, ...],
   "receipts": [{"id", "orig_name", "stored", "sha1", "amount", "date", "time", "merchant",
-                "include", "exclude_reason", "group", "note", "ocr": {...}}],
+                "include", "exclude_reason", "group", "note", "ocr": {...},
+                "source_pdf"?, "page"?}],       # a PDF page: stored is its JPEG, source_pdf the kept original
   "groups": {"G1": {"paid": 12.5}}
 }
 """
@@ -14,6 +15,8 @@ import re
 from datetime import date, datetime, timedelta
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".tif", ".tiff", ".bmp", ".gif", ".webp"}
+PDF_EXT = {".pdf"}
+RECEIPT_EXT = IMAGE_EXT | PDF_EXT       # what can be imported; a PDF becomes one receipt (a JPEG) per page
 
 
 def new_trip(name):
@@ -71,20 +74,6 @@ def total_days(periods):
         if a and b and b >= a:
             days.update(a + timedelta(n) for n in range((b - a).days + 1))
     return len(days)
-
-
-def in_periods(day, periods):
-    if not day:
-        return False
-    x = d(day)
-    for p in periods:
-        try:
-            a, b = d(p.get("start")), d(p.get("end"))
-        except ValueError:
-            continue
-        if a and b and a <= x <= b:
-            return True
-    return False
 
 
 # ---------- duplicates ----------
@@ -253,7 +242,6 @@ def build_claims(trip):
                                min(m["orig_name"] for m in c["members"])))
     for i, c in enumerate(claims, 1):
         c["no"] = i
-        c["in_period"] = in_periods(c["date"], trip["periods"])
     return claims
 
 
@@ -265,8 +253,8 @@ def plan_filenames(trip, claims):
     """Name = 序号_金额_日期.ext ; linked group = 序号_金额_日期-1/-2.
 
     The 序号 equals the claim number (date order), so Finder lists files in date order and they match
-    the Excel / PDF numbering. Claims outside the trip dates and excluded receipts go to 未计入/
-    (out-of-period ones keep their number). Clashes are checked on the name without extension.
+    the Excel / PDF numbering. Excluded receipts go to 未计入/. The receipt's date is not checked against the trip's
+    dates: only the total is limited (days x daily rate). Clashes are checked on the name without extension.
     """
     used = set()   # lower-cased names without extension
     plan = {}      # receipt id -> relative filename
@@ -285,8 +273,6 @@ def plan_filenames(trip, claims):
     width = max(2, len(str(len(claims))))
     for c in claims:
         base = f"{c['no']:0{width}d}_{fmt_amount(c['amount'])}_{c['date'] or '未知日期'}"
-        if not c.get("in_period", True):
-            base = "未计入/" + base
         if c["group"] and len(c["members"]) > 1:
             b = unique(base, len(c["members"]))
             for k, m in enumerate(c["members"], 1):
@@ -307,7 +293,7 @@ def plan_filenames(trip, claims):
 
 
 def ext_of(r):
-    m = re.search(r"\.[A-Za-z0-9]+$", r["orig_name"])
+    m = re.search(r"\.[A-Za-z0-9]+$", r.get("stored") or r["orig_name"])    # a PDF page is stored as a JPEG
     return m.group(0).lower() if m else ".jpg"
 
 
@@ -315,11 +301,10 @@ def summary(trip, claims=None):
     claims = claims if claims is not None else build_claims(trip)
     days = total_days(trip["periods"])
     cap = round(days * float(trip.get("rate") or 0), 2)
-    spent = round(sum(c["amount"] or 0 for c in claims if c["in_period"]), 2)
-    out_of_period = round(sum(c["amount"] or 0 for c in claims if not c["in_period"]), 2)
+    spent = round(sum(c["amount"] or 0 for c in claims), 2)
     return {
         "days": days, "rate": trip.get("rate"), "cap": cap, "spent": spent,
         "reimburse": round(min(spent, cap), 2), "over": round(max(0, spent - cap), 2),
-        "out_of_period": out_of_period, "claims": len(claims),
-        "missing": sum(1 for c in claims if c["amount"] is None or not c["date"]),
+        "claims": len(claims),
+        "missing": sum(1 for c in claims if c["amount"] is None),
     }

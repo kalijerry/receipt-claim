@@ -8,12 +8,13 @@ from importlib.metadata import distributions
 from pathlib import Path
 
 BUNDLED = ["rapidocr", "onnxruntime-directml", "openvino", "opencv-python", "opencv-python-headless", "numpy", "pillow",
-           "pillow-heif", "openpyxl", "reportlab", "shapely", "pyclipper", "omegaconf", "pyyaml", "tqdm", "six",
+           "pillow-heif", "pypdfium2", "openpyxl", "reportlab", "shapely", "pyclipper", "omegaconf", "pyyaml", "tqdm", "six",
            "colorlog", "requests"]
 MODELS = """Recognition models (ONNX files in the "models" folder): PP-OCRv4 / PP-OCRv5 text detection, recognition and
 angle models from PaddlePaddle PaddleOCR, converted and distributed by the RapidOCR project. Licence: Apache-2.0.
   https://github.com/PaddlePaddle/PaddleOCR   https://github.com/RapidAI/RapidOCR
 DirectML.dll (part of onnxruntime-directml) is Microsoft's redistributable DirectML runtime.
+pypdfium2 bundles PDFium (renders PDF receipts). Licence: BSD-3-Clause / Apache-2.0. https://pdfium.googlesource.com/pdfium/
 """
 
 

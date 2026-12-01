@@ -23,6 +23,7 @@ import native  # noqa: E402  (everything OS specific: OCR, scan, preview, open f
 from core import trip as T  # noqa: E402
 from core.excel import write_workbook  # noqa: E402
 from core.extract import extract, locate  # noqa: E402
+from core import pdf as PDF  # noqa: E402
 from core import scan as S  # noqa: E402
 from core import ehr as E  # noqa: E402
 
@@ -114,27 +115,52 @@ def ensure_lines(trip):
 
 
 def add_files(trip, files):
-    """files: list of (original filename, bytes or source Path). Returns list of new receipts."""
+    """files: list of (original filename, bytes or source Path). Returns (new receipts, skipped messages).
+
+    A photo is one receipt. A PDF is one receipt per page: each page is rendered to a JPEG that goes through the
+    same recognition as a photo; the PDF itself is kept next to them in 原始票据.
+    """
     d = trip_dir(trip["name"]) / ORIG_DIR
     d.mkdir(parents=True, exist_ok=True)
     known = {r["sha1"]: r for r in trip["receipts"]}
     new, skipped = [], []
+
+    def add(name, key, content, suffix, **extra):
+        rid = uuid.uuid4().hex[:10]
+        stored = f"{rid}{suffix}"
+        (d / stored).write_bytes(content)
+        rec = {"id": rid, "orig_name": name, "stored": stored, "sha1": key,
+               "include": True, "exclude_reason": "", "group": None, "note": "", **extra}
+        known[key] = rec
+        new.append(rec)
+
     for name, data in files:
-        if Path(name).suffix.lower() not in T.IMAGE_EXT:
-            skipped.append(f"{name}（不是图片）")
+        suffix = Path(name).suffix.lower()
+        if suffix not in T.RECEIPT_EXT:
+            skipped.append(f"{name}（不是图片或 PDF）")
             continue
         raw = data.read_bytes() if isinstance(data, Path) else data
         sha = hashlib.sha1(raw).hexdigest()
+        base = Path(name).name
+        if suffix in T.PDF_EXT:
+            if f"{sha}#1" in known:                     # a page's key is the PDF's hash + its page number
+                skipped.append(f"{name}（与已导入的 {known[f'{sha}#1']['orig_name'].split(' 第')[0]} 是同一文件，已跳过）")
+                continue
+            try:
+                pages = PDF.render_pages(raw)
+            except ValueError as e:
+                skipped.append(f"{name}（{e}）")
+                continue
+            pdf_stored = f"{uuid.uuid4().hex[:10]}.pdf"
+            (d / pdf_stored).write_bytes(raw)
+            for n, jpeg in enumerate(pages, 1):
+                add(base if len(pages) == 1 else f"{base} 第{n}页", f"{sha}#{n}", jpeg, ".jpg",
+                    source_pdf=pdf_stored, page=n)
+            continue
         if sha in known:
             skipped.append(f"{name}（与已导入的 {known[sha]['orig_name']} 是同一文件，已跳过）")
             continue
-        rid = uuid.uuid4().hex[:10]
-        stored = f"{rid}{Path(name).suffix.lower()}"
-        (d / stored).write_bytes(raw)
-        rec = {"id": rid, "orig_name": Path(name).name, "stored": stored, "sha1": sha,
-               "include": True, "exclude_reason": "", "group": None, "note": ""}
-        known[sha] = rec
-        new.append(rec)
+        add(base, sha, raw, suffix)
     ocr = run_ocr([d / r["stored"] for r in new])
     for r in new:
         raw = ocr.get(str(d / r["stored"]), {"lines": []})
@@ -262,9 +288,9 @@ def scan_state(r):
 
 
 def pdf_receipts(trip, claims=None):
-    """Receipts that go into the scanned PDF: members of claims inside the trip dates."""
+    """Receipts that go into the scanned PDF: the members of every claim (excluded receipts are not claims)."""
     claims = claims if claims is not None else T.build_claims(trip)
-    return [m for c in claims if c["in_period"] for m in c["members"]]
+    return [m for c in claims for m in c["members"]]
 
 
 def needs_scan(r):
@@ -301,8 +327,6 @@ def status_of(trip):
         if not r.get("include", True):
             return "未计入：" + (r.get("exclude_reason") or "手动排除")
         c = claims_ids.get(r["id"])
-        if c and not c["in_period"]:
-            return "期外，不计入（在 未计入 文件夹）"
         if c and c["group"] and len(c["members"]) > 1:
             return "计入（关联票，合并为一单）"
         return "计入"
@@ -319,10 +343,9 @@ def export(trip):
     if todo:
         problems.append(f"还有 {len(todo)} 张票据未人工核对确认：" + "、".join(r["orig_name"] for r in todo[:5])
                         + ("…" if len(todo) > 5 else ""))
-    missing = [r["orig_name"] for r in trip["receipts"]
-               if r.get("include", True) and (r.get("amount") is None or not r.get("date"))]
+    missing = [r["orig_name"] for r in trip["receipts"] if r.get("include", True) and r.get("amount") is None]
     if missing:
-        problems.append("以下票据缺少金额或日期：" + "、".join(missing[:5]))
+        problems.append("以下票据缺少金额：" + "、".join(missing[:5]))
     use_scan = bool(trip.get("scan_enabled"))
     if use_scan:
         problems += scan_gate(trip)
@@ -352,8 +375,6 @@ def export(trip):
         items, rows = [], []
         sym = {"GBP": "£", "EUR": "€", "USD": "$", "CNY": "¥"}.get(trip.get("currency"), "")
         for c in claims:
-            if not c["in_period"]:
-                continue      # not reimbursed -> not in the PDF (still listed in Excel / 未计入)
             keys = []
             for m in c["members"]:
                 st = scan_state(m)
@@ -370,11 +391,9 @@ def export(trip):
         cover = {"head": [("报销日期", periods),
                           ("总天数 × 每日额度", f"{summ['days']} 天 × {sym}{float(trip.get('rate') or 0):.2f}"
                                                f" = {sym}{summ['cap']:.2f}"),
-                          ("期内个人实付", f"{sym}{summ['spent']:.2f}（{len(rows)} 单）"),
+                          ("个人实付", f"{sym}{summ['spent']:.2f}（{len(rows)} 单）"),
                           ("应报销金额", f"{sym}{summ['reimburse']:.2f}"),
-                          ("超出上限自付", f"{sym}{summ['over']:.2f}")]
-                 + ([("期外（不计入）", f"{sym}{summ['out_of_period']:.2f}，见 Excel 与 未计入 文件夹")]
-                    if summ["out_of_period"] else []),
+                          ("超出上限自付", f"{sym}{summ['over']:.2f}")],
                  "rows": rows, "total": f"合计 {sym}{summ['spent']:.2f}"}
         S.render_pdf(pdf, S.layout(items), lambda k: scan_dir / k, title=f"{trip['name']} 报销票据", cover=cover)
     def scan_note(r):
@@ -398,7 +417,6 @@ def view(trip):
     for r in trip["receipts"]:
         c = claim_of.get(r["id"])
         r["_claim_no"] = c["no"] if c else None
-        r["_in_period"] = c["in_period"] if c else None
         r["_filename"] = plan[r["id"]]
         r["_verified"] = T.is_verified(trip, r)
         r["_scan"] = scan_state(r)
@@ -410,7 +428,7 @@ def view(trip):
             "export_stale": bool(trip.get("exported_ts")) and trip.get("modified_ts", 0) > trip["exported_ts"],
             "scan_gate": scan_gate(trip) if trip.get("scan_enabled") else [],
             "claims": [{"no": c["no"], "group": c["group"], "amount": c["amount"], "date": c["date"],
-                        "in_period": c["in_period"], "ids": [m["id"] for m in c["members"]],
+                        "ids": [m["id"] for m in c["members"]],
                         "verified": all(T.is_verified(trip, m) for m in c["members"])} for c in claims]}
 
 
@@ -600,9 +618,9 @@ class H(BaseHTTPRequestHandler):
             if not folder.is_dir():
                 raise ValueError(f"文件夹不存在：{folder}")
             files = [(p.name, p) for p in sorted(folder.iterdir())
-                     if p.is_file() and p.suffix.lower() in T.IMAGE_EXT]
+                     if p.is_file() and p.suffix.lower() in T.RECEIPT_EXT]
             if not files:
-                raise ValueError("该文件夹里没有图片")
+                raise ValueError("该文件夹里没有图片或 PDF")
             new, skipped = add_files(t, files)
             save_trip(t)
             return self.send(200, {**view(t), "added": len(new), "skipped": skipped})
@@ -612,6 +630,8 @@ class H(BaseHTTPRequestHandler):
             if rec:
                 t["receipts"].remove(rec)
                 (trip_dir(t["name"]) / ORIG_DIR / rec["stored"]).unlink(missing_ok=True)
+                if rec.get("source_pdf") and not any(r.get("source_pdf") == rec["source_pdf"] for r in t["receipts"]):
+                    (trip_dir(t["name"]) / ORIG_DIR / rec["source_pdf"]).unlink(missing_ok=True)   # last page gone
                 for c in [*(trip_dir(t["name"]) / CACHE_DIR).glob(f"{rec['id']}_*"),
                           *(trip_dir(t["name"]) / CACHE_DIR / "scan").glob(f"{rec['id']}_*")]:
                     c.unlink()
@@ -623,9 +643,9 @@ class H(BaseHTTPRequestHandler):
             data = json.loads(self.body())
             if data.get("on", True):
                 bad = [r["orig_name"] for r in t["receipts"] if r["id"] in set(data.get("ids", []))
-                       and r.get("include", True) and (r.get("amount") is None or not r.get("date"))]
+                       and r.get("include", True) and r.get("amount") is None]
                 if bad:
-                    raise ValueError("还缺金额或日期，补全后再确认：" + "、".join(bad))
+                    raise ValueError("还缺金额，补全后再确认：" + "、".join(bad))
             T.set_verified(t, data.get("ids", []), data.get("on", True))
             save_trip(clean(t))
             return self.send(200, view(t))

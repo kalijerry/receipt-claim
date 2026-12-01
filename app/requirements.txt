@@ -1,6 +1,7 @@
 openpyxl>=3.1
 reportlab>=4.0
 pillow>=10.0
+pypdfium2>=4.30        # PDF receipts: each page is rendered to an image (wheels bundle PDFium; all platforms)
 
 # Windows only: text recognition and image processing in pure Python (macOS uses the Swift tools in ocr/).
 # Three ways to run the recognition models, the fastest one for the computer is measured on first start
