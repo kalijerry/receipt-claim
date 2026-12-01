@@ -227,7 +227,7 @@ details pre{white-space:pre-wrap;background:#f5f5f7;border-radius:10px;padding:1
     <div class="stats">
       <div class="stat main"><div class="v" id="kReimb">0</div><div class="l">应报销</div></div>
       <div class="stat small"><div class="v" id="kCap">0</div><div class="l">可报销上限</div></div>
-      <div class="stat small"><div class="v" id="kSpent">0</div><div class="l">期内个人实付</div></div>
+      <div class="stat small"><div class="v" id="kSpent">0</div><div class="l">个人实付</div></div>
       <div class="stat small over" id="overStat"><div class="v" id="kOver">0</div><div class="l">超出自付</div></div>
     </div>
   </div>
@@ -235,7 +235,7 @@ details pre{white-space:pre-wrap;background:#f5f5f7;border-radius:10px;padding:1
   <div class="wrap">
     <section class="tile">
       <h2><span class="num">1</span>报销日期</h2>
-      <p class="lead">一次出差可以分好几段，每段包含首尾两天。总额度 = 总天数 × 每日额度。</p>
+      <p class="lead">一次出差可以分好几段，每段包含首尾两天。总额度 = 总天数 × 每日额度。票据上的日期不必落在这些天里，只要总金额不超过总额度就行。</p>
       <div id="periods"></div>
       <p style="margin:16px 0 0"><button class="lnk" id="addPeriod">＋ 添加一段日期</button></p>
       <div class="rate">
@@ -248,11 +248,11 @@ details pre{white-space:pre-wrap;background:#f5f5f7;border-radius:10px;padding:1
 
     <section class="tile">
       <h2><span class="num">2</span>导入票据</h2>
-      <p class="lead">支持 JPG、PNG、HEIC，可一次多选。原图会备份，同一张图重复导入会自动跳过。</p>
+      <p class="lead">支持 JPG、PNG、HEIC 和 PDF，可一次多选。PDF 的每一页算一张票据（可以再「关联为一单」）。原件会备份，同一个文件重复导入会自动跳过。</p>
       <div class="drop" id="drop">
-        <div class="big">把票据照片拖到这里</div>
+        <div class="big">把票据照片或 PDF 拖到这里</div>
         <div class="mute" style="margin-top:6px">或 <span style="color:var(--link)">点击选择文件</span></div>
-        <input type="file" id="file" multiple accept="image/*,.heic,.heif" hidden>
+        <input type="file" id="file" multiple accept="image/*,.heic,.heif,.pdf,application/pdf" hidden>
       </div>
       <div class="row" style="margin-top:18px">
         <span class="faint">也可以从本机文件夹导入</span>
@@ -487,7 +487,7 @@ $("#importFolder").onclick = async () => {
 function items(){
   const byId = Object.fromEntries(V.trip.receipts.map(r=>[r.id, r]));
   const out = V.claims.map(c => ({kind:"claim", no:c.no, group: c.ids.length>1 ? c.group : null, amount:c.amount,
-    date:c.date, in_period:c.in_period, members:c.ids.map(id=>byId[id]), verified:c.verified}));
+    date:c.date, members:c.ids.map(id=>byId[id]), verified:c.verified}));
   V.trip.receipts.filter(r=>!r._claim_no)
     .sort((a,b)=>((a.date||"9999")+(a.time||"99:99")).localeCompare((b.date||"9999")+(b.time||"99:99")))
     .forEach(r => out.push({kind:"excluded", no:null, group:null, amount:r.amount,
@@ -497,7 +497,7 @@ function items(){
 function warnsOf(r){
   const w = [...(r.ocr?.warnings||[])];
   if(r.amount==null) w.unshift("缺少金额");
-  if(!r.date) w.unshift("缺少日期");
+  if(!r.date && !w.some(x=>x.includes("未识别到日期"))) w.unshift("没有日期（可以不填，只影响排序和文件名）");
   const hasLines = (r.ocr?.lines||[]).length > 0;
   if(hasLines && r.amount!=null && !(r._hl?.amount||[]).length) w.push("票面上没找到这个金额，请再对一下原图");
   if(hasLines && r.date && r.ocr?.date_source==="ocr" && !(r._hl?.date||[]).length) w.push("票面上没找到这个日期，请再对一下原图");
@@ -505,7 +505,6 @@ function warnsOf(r){
 }
 function itemWarns(it){
   const w = it.members.flatMap(warnsOf);
-  if(it.kind==="claim" && it.date && !it.in_period) w.push("不在报销日期内，不计入合计");
   return [...new Set(w)];
 }
 function chipOf(it){
@@ -535,14 +534,14 @@ function renderList(){
     const m0 = it.members[0], w = itemWarns(it);
     const title = it.kind==="excluded" ? "未计入" : `#${it.no}`;
     const sub = [shortDate(it.date), it.members.map(m=>m.merchant).filter(Boolean)[0] || "", it.group ? `关联 ${it.members.length} 张` : ""].filter(Boolean).join(" · ");
-    return `<div class="item ${it.kind==="excluded"||(it.date&&it.in_period===false)?"off":""}" data-open="${m0.id}">
+    return `<div class="item ${it.kind==="excluded"?"off":""}" data-open="${m0.id}">
       <input type="checkbox" data-sel="${it.members.map(m=>m.id).join(",")}" ${it.members.every(m=>selected.has(m.id))?"checked":""} aria-label="选择">
       <div class="thumbs">${it.members.slice(0,2).map(m=>`<img loading="lazy" src="${tripUrl("/thumb/"+m.id)}" alt="">`).join("")}</div>
       <div><div class="t">${title} <span class="mute" style="font-weight:400">${esc(sub)}</span></div>
         ${it.kind==="excluded" ? `<div class="s">${esc(m0.exclude_reason||"手动排除")}</div>` : ""}
         ${!it.verified && w.length ? `<div class="warn">⚠ ${esc(w.join("；"))}</div>` : ""}</div>
       <div class="amt">${money(it.amount)}</div>
-      <div class="st">${it.kind==="claim"&&it.date&&!it.in_period?'<span class="chip c-bad">期外</span> ':""}${it.group?'<span class="chip c-grp">关联单</span> ':""}${scanChip(it)}${chipOf(it)}</div>
+      <div class="st">${it.group?'<span class="chip c-grp">关联单</span> ':""}${scanChip(it)}${chipOf(it)}</div>
     </div>`;
   }).join("");
   $("#noRows").style.display = all.length ? "none" : "";
@@ -682,9 +681,8 @@ function renderSheet(fresh){
     if(el){ if(typed!=null && el.value!==typed) el.value = typed; el.focus(); }   // don't lose what was typed during a save
   }
 
-  const outP = it.kind==="claim" && it.date && !it.in_period;
   $("#sAmt").innerHTML = it.kind==="excluded" ? "本张不计入报销"
-    : `本单计入 <b>${money(it.amount)}</b>　${fmtDate(it.date)}${outP?' <span class="chip c-bad">不在报销日期内</span>':""}`;
+    : `本单计入 <b>${money(it.amount)}</b>　${fmtDate(it.date)}`;
   $("#sPrev").disabled = !neighbour(-1); $("#sNext").disabled = !neighbour(1);
   const sc = $("#sConfirm");
   if(it.verified){ sc.textContent = "取消确认"; sc.classList.add("ghost"); }
@@ -873,10 +871,9 @@ $("#sForm").addEventListener("click", async e => {
     renderSheet();
   }
 });
-function inPdf(m){ return V.claims.some(c=>c.in_period && c.ids.includes(m.id)); }
+function inPdf(m){ return V.claims.some(c=>c.ids.includes(m.id)); }
 function scanBox(m){
   const st = m._scan;
-  if(V.scan_enabled && m.include && !inPdf(m)) return `<div class="scanbox" style="margin-top:12px;background:#f0f0f2;color:var(--mute)">期外单据，不放进扫描版 PDF</div>`;
   if(!V.scan_enabled || !m.include || !st) return V.scan_enabled && m.include ? `<div class="scanbox bad" style="margin-top:12px">还没有扫描版，请在第 4 步生成</div>` : "";
   const c = st.check || {};
   const facts = st.mode ? `金额 ${c.amount_ok?"✓":"✗"}　日期 ${c.date_ok===null?"票面无日期":c.date_ok?"✓":"✗"}　内容完整 ${c.content_ok?"✓":"✗"}` : "";
@@ -916,8 +913,8 @@ async function confirmCurrent(wantOn){
     return renderSheet();
   }
   if(!fresh.verified){
-    const miss = fresh.kind==="claim" && fresh.members.some(m=>m.include && (m.amount==null || !m.date));
-    if(miss) return toast("还缺金额或日期，补全后再确认");
+    const miss = fresh.kind==="claim" && fresh.members.some(m=>m.include && m.amount==null);
+    if(miss) return toast("还缺金额，补全后再确认");
     try{ render(await api("POST", tripUrl("/confirm"), {ids, on:true})); }
     catch(e){ return toast(e.message, 5000); }
   }
@@ -985,7 +982,7 @@ $("#export").onclick = async () => {
     const res = await api("POST", tripUrl("/export"));
     const x = res.summary;
     render(await api("GET", tripUrl()));
-    $("#result").innerHTML = `<b>已生成。</b> 共 ${x.claims} 单、${res.files.length} 张图片，总天数 ${x.days}，上限 ${money(x.cap)}，期内实付 ${money(x.spent)}，<b>应报销 ${money(x.reimburse)}</b>${x.out_of_period?`；期外 ${money(x.out_of_period)} 不计入（在「未计入」文件夹）`:""}。<br>
+    $("#result").innerHTML = `<b>已生成。</b> 共 ${x.claims} 单、${res.files.length} 张图片，总天数 ${x.days}，上限 ${money(x.cap)}，实付 ${money(x.spent)}，<b>应报销 ${money(x.reimburse)}</b>。<br>
       <span class="faint">${esc(res.excel)}${res.pdf?"<br>"+esc(res.pdf):""}</span>`;
     $("#result").style.display = "block";
   }catch(e){ toast("还不能生成：" + e.message, 7000); }

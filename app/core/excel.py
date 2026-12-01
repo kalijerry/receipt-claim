@@ -54,18 +54,17 @@ def write_workbook(path, trip, claims, plan, status_of, scan_note=lambda r: ""):
         for col in range(1, 5):
             ws.cell(r, col).border = BOX
     last = first + max(len(periods), 1) - 1
-    prange = (f"汇总!$B${first}:$B${last}", f"汇总!$C${first}:$C${last}")
 
     r = last + 2
+    claim_end = max(len(claims), 1) + 1          # last row of the 明细 sheet's claims (its totals sit below)
     rows = [
         ("出差总天数", f"=SUM(D{first}:D{last})", "0"),
         ("每日额度", float(trip.get("rate") or 0), money),
         ("可报销上限（天数 × 额度）", None, money),
-        ("期内个人实付合计", "=SUMIFS(明细!$E:$E,明细!$H:$H,\"是\")", money),
-        ("期外金额（不计入）", "=SUMIFS(明细!$E:$E,明细!$H:$H,\"否\")", money),
+        ("个人实付合计", f"=SUM(明细!$E$2:$E${claim_end})", money),
         ("应报销金额", None, money),
         ("超出上限自付部分", None, money),
-        ("单据数（计入 / 全部）", "=COUNTIF(明细!$H:$H,\"是\")&\" / \"&COUNTA(明细!$A:$A)-1", None),
+        ("单据数", f"=COUNT(明细!$A$2:$A${claim_end})", None),
     ]
     refs = {}
     for label, val, fmt in rows:
@@ -79,8 +78,8 @@ def write_workbook(path, trip, claims, plan, status_of, scan_note=lambda r: ""):
         r += 1
     ws[refs["每日额度"]].font = INPUT_FONT
     ws[refs["可报销上限（天数 × 额度）"]] = f"={refs['出差总天数']}*{refs['每日额度']}"
-    ws[refs["应报销金额"]] = f"=MIN({refs['期内个人实付合计']},{refs['可报销上限（天数 × 额度）']})"
-    ws[refs["超出上限自付部分"]] = f"=MAX(0,{refs['期内个人实付合计']}-{refs['可报销上限（天数 × 额度）']})"
+    ws[refs["应报销金额"]] = f"=MIN({refs['个人实付合计']},{refs['可报销上限（天数 × 额度）']})"
+    ws[refs["超出上限自付部分"]] = f"=MAX(0,{refs['个人实付合计']}-{refs['可报销上限（天数 × 额度）']})"
     for k in ("应报销金额",):
         ws[refs[k]].fill = KEY_FILL
         ws[refs[k]].font = Font(bold=True, size=12)
@@ -88,8 +87,8 @@ def write_workbook(path, trip, claims, plan, status_of, scan_note=lambda r: ""):
 
     # ---------------- 明细（每单一行）----------------
     ws2 = wb.create_sheet("明细")
-    _header(ws2, 1, ["单号", "日期", "商户", "票据张数", "个人实付金额", "文件名", "关联说明", "是否在报销期内", "备注"],
-            [7, 12, 24, 9, 14, 38, 40, 14, 30])
+    _header(ws2, 1, ["单号", "日期", "商户", "票据张数", "个人实付金额", "文件名", "关联说明", "备注"],
+            [7, 12, 24, 9, 14, 38, 40, 30])
     for i, c in enumerate(claims, 2):
         names = [plan[m["id"]] for m in c["members"]]
         link = ""
@@ -106,21 +105,17 @@ def write_workbook(path, trip, claims, plan, status_of, scan_note=lambda r: ""):
         ac.number_format = money
         ws2.cell(i, 6, "\n".join(names)).alignment = Alignment(wrap_text=True, vertical="top")
         ws2.cell(i, 7, link).alignment = Alignment(wrap_text=True, vertical="top")
-        ws2.cell(i, 8, f'=IF(B{i}="","否",IF(COUNTIFS({prange[0]},"<="&B{i},{prange[1]},">="&B{i})>0,"是","否"))')
-        ws2.cell(i, 9, c.get("note", ""))
-        for col in range(1, 10):
+        ws2.cell(i, 8, c.get("note", ""))
+        for col in range(1, 9):
             ws2.cell(i, col).border = BOX
         if c["amount"] is None or not c["date"]:
-            for col in range(1, 10):
+            for col in range(1, 9):
                 ws2.cell(i, col).fill = WARN_FILL
     end = len(claims) + 1
     t = end + 1
     ws2.cell(t, 4, "合计").font = Font(bold=True)
     ws2.cell(t, 5, f"=SUM(E2:E{end})").number_format = money
-    ws2.cell(t + 1, 4, "期内合计").font = Font(bold=True)
-    ws2.cell(t + 1, 5, f'=SUMIFS(E2:E{end},H2:H{end},"是")').number_format = money
     ws2.freeze_panes = "A2"
-    # The 汇总 sheet sums whole columns; keep the totals out of column H so they aren't double counted.
 
     # ---------------- 票据清单（每张图片一行）----------------
     ws3 = wb.create_sheet("票据清单")

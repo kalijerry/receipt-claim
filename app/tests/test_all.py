@@ -31,7 +31,8 @@ def sample_files():
 
 
 def rec(i, amount, day, **kw):
-    r = {"id": f"r{i}", "orig_name": kw.pop("name", f"IMG_{i}.jpeg"), "stored": f"r{i}.jpeg", "sha1": f"s{i}",
+    name = kw.pop("name", f"IMG_{i}.jpeg")
+    r = {"id": f"r{i}", "orig_name": name, "stored": f"r{i}{Path(name).suffix.lower()}", "sha1": f"s{i}",
          "amount": amount, "date": day, "time": kw.pop("time", None), "merchant": "", "include": True,
          "exclude_reason": "", "group": None, "note": "", "ocr": {"amount": amount, "date": day}}
     r.update(kw)
@@ -74,12 +75,6 @@ class TestPeriods(unittest.TestCase):
     def test_multi_segment_days(self):
         self.assertEqual(T.total_days(self.P), 4 + 5)
         self.assertEqual(T.summary({**T.new_trip("x"), "periods": self.P})["cap"], 450)
-
-    def test_boundaries_and_gap(self):
-        for day, inside in [("2026-09-03", True), ("2026-09-06", True), ("2026-09-07", False),
-                            ("2026-09-08", True), ("2026-09-12", True), ("2026-09-13", False), (None, False)]:
-            with self.subTest(day):
-                self.assertEqual(T.in_periods(day, self.P), inside)
 
     def test_problems(self):
         self.assertEqual(T.period_problems(self.P), [])
@@ -133,16 +128,24 @@ class TestClaims(unittest.TestCase):
                                  "03_9.99_2026-09-05.jpeg", "04_3.00_2026-09-05.jpeg",
                                  "05_100.00_2026-09-11.jpeg"])
 
-    def test_excluded_and_out_of_period(self):
-        t = self.trip([rec(1, 10, "2026-09-07"), rec(2, 30, "2026-09-09", include=False, exclude_reason="重复")])
+    def test_dates_are_not_a_limit_only_the_total_is(self):
+        # 09-07 is a gap between the two periods, 10-01 is far outside, one receipt has no date at all
+        t = self.trip([rec(1, 10, "2026-09-07"), rec(2, 30, "2026-10-01"), rec(3, 5, None),
+                       rec(4, 40, "2026-09-09", include=False, exclude_reason="重复")])
         claims = T.build_claims(t)
-        self.assertEqual(len(claims), 1)
-        self.assertFalse(claims[0]["in_period"])
+        self.assertEqual(len(claims), 3)                      # the excluded one is the only one left out
         s = T.summary(t, claims)
-        self.assertEqual((s["spent"], s["out_of_period"]), (0, 10))
+        self.assertEqual((s["spent"], s["reimburse"], s["over"], s["missing"]), (45, 45, 0, 0))
         plan = T.plan_filenames(t, claims)
-        self.assertTrue(plan["r2"].startswith("未计入/"))
-        self.assertEqual(plan["r1"], "未计入/01_10.00_2026-09-07.jpeg")   # out of period keeps its number
+        self.assertEqual(plan["r1"], "01_10.00_2026-09-07.jpeg")
+        self.assertEqual(plan["r3"], "03_5.00_未知日期.jpeg")
+        self.assertTrue(plan["r4"].startswith("未计入/"))
+        t["receipts"][1]["amount"] = None                      # an amount is still needed
+        self.assertEqual(T.summary(t)["missing"], 1)
+
+    def test_pdf_page_is_named_after_its_jpeg(self):
+        r = rec(1, 8, "2026-09-04", name="invoice.pdf 第2页", stored="r1.jpg")
+        self.assertEqual(T.ext_of(r), ".jpg")                 # the stored JPEG, not what the name looks like
 
     def test_cap(self):
         t = self.trip([rec(i, 100, "2026-09-04") for i in range(6)])   # 600 spent, 9 days * 50 = 450 cap
@@ -224,15 +227,13 @@ class TestExcelFormulas(unittest.TestCase):
             p = Path(d) / "x.xlsx"
             write_workbook(p, t, claims, plan, lambda r: "")
             xl = ExcelCompiler(filename=str(p))
-            got = {xl.evaluate(f"汇总!A{r}"): xl.evaluate(f"汇总!B{r}") for r in range(8, 15)}  # row 15 uses COUNTA, which pycel lacks
+            got = {xl.evaluate(f"汇总!A{r}"): xl.evaluate(f"汇总!B{r}") for r in range(8, 15)}
             self.assertEqual(got["出差总天数"], 9)
             self.assertEqual(got["可报销上限（天数 × 额度）"], 450)
-            self.assertAlmostEqual(got["期内个人实付合计"], 20 + 12.34 + 5)
-            self.assertAlmostEqual(got["期外金额（不计入）"], 99)
-            self.assertAlmostEqual(got["应报销金额"], 37.34)
+            self.assertAlmostEqual(got["个人实付合计"], 20 + 12.34 + 5 + 99)    # 99 is dated between the periods: still counts
+            self.assertAlmostEqual(got["应报销金额"], 136.34)
             self.assertEqual(got["超出上限自付部分"], 0)
-            flags = [xl.evaluate(f"明细!H{i}") for i in range(2, 2 + len(claims))]
-            self.assertEqual(flags, ["是" if c["in_period"] else "否" for c in claims])
+            self.assertEqual(got["单据数"], 4)
             s = T.summary(t, claims)
             self.assertAlmostEqual(got["应报销金额"], s["reimburse"])
 
@@ -464,12 +465,110 @@ class TestServerEndToEnd(unittest.TestCase):
         self.assertGreaterEqual(len(pdf), 2)
         pdf.close()      # Windows cannot replace a file that is still open (the next export rewrites the PDF)
 
-        # out-of-period claims leave the PDF and go to 未计入
+        # receipts dated outside the trip still count; only the total is limited (2 days x 50 = 100 here)
         self.call("PUT", "", {"periods": [{"start": "2026-09-10", "end": "2026-09-11"}]})
         code, res = self.call("POST", "/export")
         self.assertEqual(code, 200, res)
-        self.assertEqual(res["summary"]["spent"], 0)
-        self.assertTrue(all(f.startswith("未计入/") for f in res["files"]))
+        self.assertEqual((res["summary"]["spent"], res["summary"]["cap"]), (33.5, 100))
+        self.assertFalse(any(f.startswith("未计入/") for f in res["files"]))
+
+
+class TestPdfImport(unittest.TestCase):
+    """A PDF becomes one receipt per page; the recognition engine is replaced by a stand-in that reads fixed lines."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib
+        import os
+        cls.tmp = tempfile.TemporaryDirectory()
+        os.environ["BX_OUTPUT"] = cls.tmp.name + "/out"
+        import server
+        cls.srv = importlib.reload(server)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    @staticmethod
+    def make_pdf(pages, size=(595, 842)):
+        import io
+        from reportlab.pdfgen import canvas
+        buf = io.BytesIO()
+        c = canvas.Canvas(buf, pagesize=size)
+        for lines in pages:
+            for i, text in enumerate(lines):
+                c.drawString(60, size[1] - 80 - i * 24, text)
+            c.showPage()
+        c.save()
+        return buf.getvalue()
+
+    def fake_ocr(self, paths, readers=None):
+        box = [0.1, 0.1, 0.5, 0.03]
+        lines = {"p1": ["CORNER CAFE", "Date: 06/09/2026", "Total: £14.00"], "p2": ["HOTEL", "Total: £120.00"]}
+        out = {}
+        for p in paths:
+            self.seen.append(Path(p).name)
+            page = "p1" if len(self.seen) % 2 else "p2"
+            out[str(p)] = {"file": str(p), "lines": [{"text": t, "conf": 0.99, "box": box} for t in lines[page]]}
+        return out
+
+    def run_import(self, trip, files):
+        from unittest import mock
+        self.seen = []
+        with mock.patch.object(self.srv, "run_ocr", self.fake_ocr), mock.patch.object(self.srv.S, "facts_all", lambda raw: {}):
+            return self.srv.add_files(trip, files)
+
+    def test_each_page_is_a_receipt_and_the_pdf_is_kept(self):
+        t = T.new_trip("pdf")
+        self.srv.trip_dir("pdf").mkdir(parents=True)
+        pdf = self.make_pdf([["Total: 14.00"], ["Total: 120.00"]])
+        new, skipped = self.run_import(t, [("发票.pdf", pdf)])
+        self.assertEqual((len(new), skipped), (2, []))
+        self.assertEqual([r["orig_name"] for r in new], ["发票.pdf 第1页", "发票.pdf 第2页"])
+        self.assertEqual([r["page"] for r in new], [1, 2])
+        d = self.srv.trip_dir("pdf") / self.srv.ORIG_DIR
+        for r in new:
+            self.assertTrue(r["stored"].endswith(".jpg"))
+            self.assertEqual((d / r["stored"]).read_bytes()[:2], b"\xff\xd8")        # a real JPEG
+            self.assertTrue((d / r["source_pdf"]).read_bytes().startswith(b"%PDF"))
+        self.assertEqual(new[0]["source_pdf"], new[1]["source_pdf"])
+        self.assertEqual((new[0]["amount"], new[0]["date"]), (14.0, "2026-09-06"))
+        self.assertEqual(len({r["sha1"] for r in new}), 2)                           # pages are not duplicates of each other
+        self.assertFalse(any(r["include"] is False for r in t["receipts"] + new))
+        plan = T.plan_filenames(t, T.build_claims({**t, "receipts": new}))
+        self.assertTrue(all(v.endswith(".jpg") for v in plan.values()))
+
+    def test_same_pdf_twice_and_a_single_page_pdf(self):
+        t = T.new_trip("pdf2")
+        self.srv.trip_dir("pdf2").mkdir(parents=True)
+        pdf = self.make_pdf([["Total: 14.00"]])
+        new, _ = self.run_import(t, [("one.pdf", pdf)])
+        self.assertEqual([r["orig_name"] for r in new], ["one.pdf"])                  # no "page 1" for a one-page PDF
+        t["receipts"] = new
+        again, skipped = self.run_import(t, [("copy of one.pdf", pdf), ("one.PDF", pdf)])
+        self.assertEqual(again, [])
+        self.assertEqual(len(skipped), 2)
+        self.assertTrue(all("同一文件" in m and "one.pdf" in m for m in skipped), skipped)
+
+    def test_broken_pdf_and_other_files_are_skipped_with_a_reason(self):
+        t = T.new_trip("pdf3")
+        self.srv.trip_dir("pdf3").mkdir(parents=True)
+        new, skipped = self.run_import(t, [("bad.pdf", b"not a pdf"), ("notes.txt", b"x")])
+        self.assertEqual(new, [])
+        self.assertTrue(any("bad.pdf" in m and "损坏" in m for m in skipped))
+        self.assertTrue(any("notes.txt" in m for m in skipped))
+
+    def test_render_pages_size(self):
+        from PIL import Image
+        import io
+        from core import pdf as PDF
+        a4, = PDF.render_pages(self.make_pdf([["x"]]))
+        w, h = Image.open(io.BytesIO(a4)).size                                       # A4 at 200 dpi: about 1654 x 2339
+        self.assertTrue(abs(w - 1654) <= 1 and abs(h - 2339) <= 1, (w, h))
+        huge, = PDF.render_pages(self.make_pdf([["x"]], size=(3000, 3000)))
+        self.assertEqual(max(Image.open(io.BytesIO(huge)).size), PDF.MAX_SIDE)
+        with self.assertRaises(ValueError):
+            PDF.render_pages(self.make_pdf([["x"]] * 3), max_pages=2)
 
 
 class TestPlatformIndependentHelpers(unittest.TestCase):
@@ -696,13 +795,13 @@ class TestExtractRules(unittest.TestCase):
         alone = self.ex(rows, alt=no_date)
         self.assertTrue(any("只有一个" in w for w in alone["warnings"]))
 
-    def test_printed_date_must_fit_the_photo_and_the_trip(self):
+    def test_printed_date_must_fit_the_photo_but_not_the_trip(self):
         far = self.ex(["TOTAL £9.00", "05/10/2026"], exif="2026:10:07 18:00:00")
         self.assertTrue(any("拍摄日期" in w for w in far["warnings"]))
         near = self.ex(["TOTAL £9.00", "05/10/2026"], exif="2026:10:06 00:30:00")
         self.assertEqual(near["warnings"], [])
-        outside = self.ex(["TOTAL £9.00", "01/09/2026"], periods=self.PERIOD)
-        self.assertTrue(any("不在报销日期内" in w for w in outside["warnings"]))
+        outside = self.ex(["TOTAL £9.00", "01/09/2026"], periods=self.PERIOD)       # outside the trip: nothing to warn about
+        self.assertEqual(outside["warnings"], [])
 
     def test_no_printed_date_falls_back_to_the_photo(self):
         r = self.ex(["TOTAL £9.00"], exif="2026:10:05 09:00:00")
